@@ -1,0 +1,31 @@
+# ============================================================
+# PYTHON DEPENDENCIES
+# ============================================================
+
+# ─── Django Core ─────────────────────────────────────────
+Django==4.2.7
+djangorestframework==3.14.0
+django-cors-headers==4.3.1        # Allow React frontend to call API
+drf-spectacular==0.26.5           # OpenAPI/Swagger docs auto-generation
+
+# ─── Kafka Client ────────────────────────────────────────
+# kafka-python: Pure Python Kafka client
+#   - KafkaProducer: sends messages to topics
+#   - KafkaConsumer: reads messages from topics
+#   - KafkaAdminClient: manages topics, configs
+kafka-python==2.0.2
+
+# ─── Cassandra Driver ────────────────────────────────────
+# cassandra-driver: Official DataStax Python driver
+#   - Uses binary protocol (fast)
+#   - Supports async queries
+#   - Connection pooling built-in
+cassandra-driver==3.29.1
+
+# ─── Utilities ───────────────────────────────────────────
+python-dotenv==1.0.0              # Load .env files
+celery==5.3.4                     # Async task queue (optional background jobs)
+redis==5.0.1                      # Used by Celery broker (if needed)
+requests==2.31.0                  # HTTP client for internal calls
+python-dateutil==2.8.2            # Date parsing utilities
+pytz==2023.3                      # Timezone support

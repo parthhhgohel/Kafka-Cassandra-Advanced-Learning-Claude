@@ -1,0 +1,267 @@
+version: "3.9"
+
+# ============================================================
+# ENTERPRISE KAFKA + CASSANDRA LEARNING PLATFORM
+# ============================================================
+# Services:
+#   - zookeeper      : Kafka's coordination service (metadata, leader election)
+#   - kafka          : Message broker (3 topics auto-created)
+#   - kafka-ui       : Web UI to visualize Kafka topics/messages
+#   - cassandra      : Distributed NoSQL wide-column database
+#   - backend        : Django REST Framework API
+#   - frontend       : React.js + Vite
+#   - nginx          : Reverse proxy
+# ============================================================
+
+services:
+
+  # ─────────────────────────────────────────────────────────
+  # ZOOKEEPER
+  # Kafka REQUIRES ZooKeeper to:
+  #   1. Store broker metadata (who is alive, who is leader)
+  #   2. Coordinate distributed consensus (which broker leads which partition)
+  #   3. Track consumer group offsets (in older Kafka; newer uses KRaft)
+  # Without ZooKeeper, Kafka brokers cannot start.
+  # ─────────────────────────────────────────────────────────
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.5.0
+    container_name: zookeeper
+    hostname: zookeeper
+    ports:
+      - "2181:2181"        # Client port - Kafka connects here
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000    # Heartbeat in ms; sessions expire after 2x this
+      ZOOKEEPER_SYNC_LIMIT: 2      # Followers must sync within 2 ticks
+    volumes:
+      - zookeeper_data:/var/lib/zookeeper/data
+      - zookeeper_logs:/var/lib/zookeeper/log
+    networks:
+      - kafka_net
+    healthcheck:
+      test: ["CMD", "bash", "-c", "echo ruok | nc localhost 2181"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  # ─────────────────────────────────────────────────────────
+  # KAFKA BROKER
+  # A Kafka broker is a server that:
+  #   - Receives messages from producers
+  #   - Stores messages in topic-partitions (on disk)
+  #   - Serves messages to consumers
+  #
+  # KEY CONCEPTS:
+  #   Topic      = Named channel for messages (like a table in DB)
+  #   Partition  = Ordered, immutable log within a topic (parallelism unit)
+  #   Offset     = Position of a message within a partition (auto-increment)
+  #   Replication= Copy of partitions across brokers (fault tolerance)
+  #   Leader     = Broker handling reads/writes for a partition
+  #   Follower   = Broker keeping a replica (takes over if leader dies)
+  # ─────────────────────────────────────────────────────────
+  kafka:
+    image: confluentinc/cp-kafka:7.5.0
+    container_name: kafka
+    hostname: kafka
+    depends_on:
+      zookeeper:
+        condition: service_healthy
+    ports:
+      - "9092:9092"        # External client access (from your machine)
+      - "9093:9093"        # Internal Docker network access
+    environment:
+      # Which ZooKeeper to connect to
+      KAFKA_ZOOKEEPER_CONNECT: "zookeeper:2181"
+
+      # LISTENER CONFIGURATION:
+      # INTERNAL = for Docker services (broker-to-broker, backend container)
+      # EXTERNAL = for clients outside Docker (your host machine, kafka-ui)
+      KAFKA_LISTENERS: "INTERNAL://0.0.0.0:9093,EXTERNAL://0.0.0.0:9092"
+      KAFKA_ADVERTISED_LISTENERS: "INTERNAL://kafka:9093,EXTERNAL://localhost:9092"
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: "INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT"
+      KAFKA_INTER_BROKER_LISTENER_NAME: "INTERNAL"
+
+      # REPLICATION FACTOR = how many copies of each partition
+      # Set to 1 because we have only 1 broker (production uses 3+)
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+
+      # DEFAULT PARTITIONS per topic (more partitions = more parallelism)
+      KAFKA_NUM_PARTITIONS: 3
+
+      # LOG RETENTION: keep messages for 7 days (default)
+      KAFKA_LOG_RETENTION_HOURS: 168
+
+      # LOG SEGMENT SIZE: create a new segment file every 1GB
+      KAFKA_LOG_SEGMENT_BYTES: 1073741824
+
+      # COMPRESSION: snappy balances speed vs compression ratio
+      KAFKA_COMPRESSION_TYPE: snappy
+
+      # AUTO-CREATE topics when a producer first sends to them
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+
+      # Unique ID for this broker in the cluster
+      KAFKA_BROKER_ID: 1
+
+      # JVM heap size
+      KAFKA_HEAP_OPTS: "-Xmx512m -Xms256m"
+
+    volumes:
+      - kafka_data:/var/lib/kafka/data
+    networks:
+      - kafka_net
+    healthcheck:
+      test: ["CMD", "kafka-broker-api-versions", "--bootstrap-server", "localhost:9092"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+    restart: unless-stopped
+
+  # ─────────────────────────────────────────────────────────
+  # KAFKA UI (Provectus)
+  # A beautiful web dashboard to:
+  #   - Browse topics, partitions, offsets
+  #   - Produce test messages
+  #   - View consumer groups and lag
+  #   - Monitor broker health
+  # Access at: http://localhost:8080
+  # ─────────────────────────────────────────────────────────
+  kafka-ui:
+    image: provectuslabs/kafka-ui:latest
+    container_name: kafka-ui
+    depends_on:
+      kafka:
+        condition: service_healthy
+    ports:
+      - "8080:8080"
+    environment:
+      KAFKA_CLUSTERS_0_NAME: "local-kafka-cluster"
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: "kafka:9093"
+      KAFKA_CLUSTERS_0_ZOOKEEPER: "zookeeper:2181"
+    networks:
+      - kafka_net
+    restart: unless-stopped
+
+  # ─────────────────────────────────────────────────────────
+  # CASSANDRA NODE
+  # Apache Cassandra is a distributed NoSQL database designed for:
+  #   - High availability (no single point of failure)
+  #   - Horizontal scalability (add nodes, no downtime)
+  #   - High write throughput (append-only SSTable storage)
+  #
+  # KEY CONCEPTS:
+  #   Keyspace     = Database namespace (like a DB in MySQL)
+  #   Table        = Column family (rows can have different columns!)
+  #   Partition Key= Determines which node stores the row (hashed)
+  #   Clustering Key = Orders rows within a partition
+  #   CQL          = Cassandra Query Language (SQL-like)
+  #   Replication  = Copies of data across nodes
+  #   Consistency  = QUORUM, ONE, ALL (CAP theorem trade-off)
+  # ─────────────────────────────────────────────────────────
+  cassandra:
+    image: cassandra:4.1
+    container_name: cassandra
+    hostname: cassandra
+    ports:
+      - "9042:9042"        # CQL native transport port
+      - "7000:7000"        # Inter-node communication
+    environment:
+      # Seed nodes are the first contact points for new nodes joining cluster
+      CASSANDRA_SEEDS: "cassandra"
+      CASSANDRA_CLUSTER_NAME: "KafkaLearnCluster"
+      CASSANDRA_DC: "datacenter1"
+      CASSANDRA_RACK: "rack1"
+      # Heap: 512MB max (production uses 8-16GB)
+      MAX_HEAP_SIZE: "512M"
+      HEAP_NEWSIZE: "128M"
+      # Replication strategy for new keyspaces
+      CASSANDRA_ENDPOINT_SNITCH: SimpleSnitch
+    volumes:
+      - cassandra_data:/var/lib/cassandra
+    networks:
+      - kafka_net
+    healthcheck:
+      test: ["CMD-SHELL", "nodetool status | grep -E '^UN'"]
+      interval: 30s
+      timeout: 20s
+      retries: 10
+      start_period: 60s
+    restart: unless-stopped
+
+  # ─────────────────────────────────────────────────────────
+  # DJANGO REST FRAMEWORK BACKEND
+  # ─────────────────────────────────────────────────────────
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: backend
+    depends_on:
+      kafka:
+        condition: service_healthy
+      cassandra:
+        condition: service_healthy
+    ports:
+      - "8000:8000"
+    environment:
+      # Kafka connection
+      KAFKA_BOOTSTRAP_SERVERS: "kafka:9093"
+
+      # Cassandra connection
+      CASSANDRA_HOSTS: "cassandra"
+      CASSANDRA_PORT: "9042"
+      CASSANDRA_KEYSPACE: "kafka_learn"
+
+      # Django settings
+      DJANGO_SECRET_KEY: "enterprise-secret-key-change-in-production-xyz123"
+      DJANGO_DEBUG: "True"
+      DJANGO_ALLOWED_HOSTS: "*"
+
+    volumes:
+      - ./backend:/app
+    networks:
+      - kafka_net
+    restart: unless-stopped
+
+  # ─────────────────────────────────────────────────────────
+  # REACT FRONTEND
+  # ─────────────────────────────────────────────────────────
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: frontend
+    depends_on:
+      - backend
+    ports:
+      - "5173:5173"
+    volumes:
+      - ./frontend:/app
+      - /app/node_modules
+    environment:
+      VITE_API_BASE_URL: "http://localhost:8000"
+    networks:
+      - kafka_net
+    restart: unless-stopped
+
+# ─────────────────────────────────────────────────────────
+# NAMED VOLUMES (persistent storage across container restarts)
+# ─────────────────────────────────────────────────────────
+volumes:
+  zookeeper_data:
+  zookeeper_logs:
+  kafka_data:
+  cassandra_data:
+
+# ─────────────────────────────────────────────────────────
+# NETWORKS
+# kafka_net = isolated bridge network for all services
+# Services communicate by container name (DNS resolution)
+# ─────────────────────────────────────────────────────────
+networks:
+  kafka_net:
+    driver: bridge
